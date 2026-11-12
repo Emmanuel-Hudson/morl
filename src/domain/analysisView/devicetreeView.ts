@@ -1,16 +1,16 @@
 import { z } from "zod";
 import { devicetreeSchema } from "../firmware/devicetree.js";
-import { ok } from "../result.js";
+import { err, ok } from "../result.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
   assertOwnedView,
   type AdmittedView,
   type SummaryAnalysisView,
 } from "./analysisViewShape.js";
-import { invalidAnalysisView } from "./analysisViewErrors.js";
+import { analysisViewInputError } from "./analysisViewErrors.js";
 import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import {
-  boundedViewLimitations,
+  boundedViewMessages,
   completeWithinViewCoverage,
   pageViewCoverage,
 } from "./analysisViewCoverage.js";
@@ -47,29 +47,26 @@ const counts = {
   reference_count: z.int().nonnegative(),
   unresolved_reference_count: z.int().nonnegative(),
 };
-const { artifact, header, summary, coverage } = devicetreeSchema.shape;
-export const devicetreeSummarySchema = z.strictObject({
-  artifact,
-  header,
-  summary,
-  coverage,
-  ...counts,
-});
+export const devicetreeSummarySchema = devicetreeSchema
+  .pick({ artifact: true, header: true, summary: true, coverage: true })
+  .extend(counts);
 /** Fixed-size page context; unbounded summary strings stay in the summary view. */
-export const devicetreePageContextSchema = z.strictObject({
-  artifact,
-  header,
-  coverage,
-  ...counts,
-  alias_count: z.int().nonnegative(),
-});
+export const devicetreePageContextSchema = devicetreeSchema
+  .pick({ artifact: true, header: true, coverage: true })
+  .extend({ ...counts, alias_count: z.int().nonnegative() });
 const readReport = createAnalysisViewResultReader(devicetreeSchema);
 export const projectDevicetreeView = (
   parent: AnalysisViewParent,
   view: AdmittedView,
 ) => {
+  const invalid = (message: string) =>
+    err(
+      analysisViewInputError([
+        { path: ["view"], reason: "invalid_value", message },
+      ]),
+    );
   if (view.kind !== "summary" && view.kind !== "devicetree")
-    return invalidAnalysisView(
+    return invalid(
       "Devicetree Evidence supports summary and devicetree views.",
     );
   assertOwnedView<
@@ -93,7 +90,11 @@ export const projectDevicetreeView = (
     parent_operation: "inspect_devicetree" as const,
     parent_digest: parent.evidenceId.slice(3),
     artifact: { path: r.artifact.path, sha256: r.artifact.sha256 },
-    limitations: boundedViewLimitations(parent, r.limitations),
+    limitations: boundedViewMessages(
+      [...parent.limitations, ...r.limitations],
+      parent.evidenceId,
+      "limitations",
+    ),
     unknowns: [
       "Binding-specific references, address translation and runtime hardware state are not established.",
     ],
@@ -104,27 +105,23 @@ export const projectDevicetreeView = (
       kind: "summary" as const,
       view,
       summary: { ...context, summary: r.summary },
-      coverage: completeWithinViewCoverage(r.nodes.length),
+      coverage: completeWithinViewCoverage(r.nodes.length, r.nodes.length),
     });
   if (view.collection === "properties" && view.path === undefined)
-    return invalidAnalysisView(
-      "A properties page requires an exact node path.",
-    );
+    return invalid("A properties page requires an exact node path.");
   if (
     view.path !== undefined &&
     view.collection !== "nodes" &&
     view.collection !== "properties"
   )
-    return invalidAnalysisView("path selects only nodes or properties.");
+    return invalid("path selects only nodes or properties.");
   const nodeIndex =
     view.path === undefined
       ? -1
       : r.nodes.findIndex((n) => n.path === view.path);
   const node = r.nodes[nodeIndex];
   if (view.collection === "properties" && node === undefined)
-    return invalidAnalysisView(
-      "The selected node path is absent from this Evidence.",
-    );
+    return invalid("The selected node path is absent from this Evidence.");
   // Slice retained rows before allocating projections; exact node selection keeps its original index.
   const page = <T>(rows: readonly T[], originalIndex?: number) => ({
     items: rows.slice(view.offset, view.offset + view.limit).map((row, i) => ({

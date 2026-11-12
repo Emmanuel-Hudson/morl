@@ -1,10 +1,8 @@
-import { Budget } from "../budget.js";
-import { escapeJsonPointerToken } from "../jsonPointer.js";
 import {
   AnalysisCancelledError,
   AnalysisInputError,
   AnalysisResourceConstraintError,
-  unsupportedTarget,
+  AnalysisUnsupportedTargetError,
 } from "../analysisErrorCore.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
 import { digestCanonicalValue } from "../canonicalDigest.js";
@@ -18,7 +16,6 @@ import {
   type ApiContractDiagnostic,
   type ApiContractOperation,
 } from "./apiContract.js";
-import { isRecord } from "../../kernel/isRecord.js";
 
 const methods = [
   "get",
@@ -44,7 +41,11 @@ const pathMetadata = new Set([
 // HTTP methods are case-sensitive tokens; additionalOperations preserves that spelling.
 const httpToken = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u;
 const record = (value: unknown): Record<string, unknown> | undefined =>
-  isRecord(value) ? (value as Record<string, unknown>) : undefined;
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const pointerPart = (value: string): string =>
+  value.replaceAll("~", "~0").replaceAll("/", "~1");
 const identity = (prefix: string, facts: unknown) =>
   `${prefix}_${digestCanonicalValue(facts)}`;
 
@@ -60,13 +61,14 @@ class ContractInventory {
   readonly operations: ApiContract["operations"] = [];
   readonly references: ApiContract["path_item_references"] = [];
   readonly diagnostics: ApiContractDiagnostic[] = [];
-  readonly #retainedBytes = new Budget(API_CONTRACT_FACT_BYTES);
+  #retainedBytes = 0;
 
   constructor(readonly artifact: ApiContractArtifact) {}
 
   reserve(bytes: number): Result<void, AnalysisError> {
     // Includes object/index overhead and repeated escaped Evidence delivery, not just source bytes.
-    return this.#retainedBytes.tryCharge(bytes)
+    this.#retainedBytes += bytes;
+    return this.#retainedBytes <= API_CONTRACT_FACT_BYTES
       ? ok(undefined)
       : err(
           new AnalysisResourceConstraintError(
@@ -238,7 +240,7 @@ function* additionalOperations(
     if (examined++ % 128 === 0) yield;
     const admitted = inventory.reserve(512 + method.length * 24);
     if (!admitted.ok) return admitted;
-    const source = `${pointer}/${escapeJsonPointerToken(method)}`;
+    const source = `${pointer}/${pointerPart(method)}`;
     const reserved = reservedAdditionalMethods.has(method);
     const added =
       !httpToken.test(method) || reserved
@@ -306,7 +308,7 @@ function* pathItem(
       if (!admitted.ok) return admitted;
       const diagnosed = inventory.diagnostic(
         "unknown-path-item-field",
-        `${pointer}/${escapeJsonPointerToken(key)}`,
+        `${pointer}/${pointerPart(key)}`,
         "This field is not an operation or a recognized Path Item field in the selected OpenAPI minor version.",
       );
       if (!diagnosed.ok) return diagnosed;
@@ -389,7 +391,7 @@ function* collectPaths(
     // Reserve expanded pointer/path strings before escaping or building a row.
     const admitted = inventory.reserve(512 + path.length * 16);
     if (!admitted.ok) return admitted;
-    const pointer = `/paths/${escapeJsonPointerToken(path)}`;
+    const pointer = `/paths/${pointerPart(path)}`;
     const read = path.startsWith("/")
       ? yield* pathItem(sourcePaths[path], { inventory, path, pointer, modern })
       : inventory.diagnostic(
@@ -423,10 +425,9 @@ export function* parseApiContractSteps(
   const version = /^3\.([012])\.(?:0|[1-9][0-9]*)$/u.exec(root.openapi);
   if (version === null)
     return err(
-      unsupportedTarget(
+      new AnalysisUnsupportedTargetError(
         API_CONTRACT_OPERATION,
         artifact.path,
-        "openapi",
         "Only OpenAPI 3.0, 3.1 and 3.2 JSON documents are supported.",
       ),
     );

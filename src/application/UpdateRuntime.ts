@@ -1,4 +1,3 @@
-import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import { realpath, stat } from "node:fs/promises";
 import { homeDirectoryFromEnvironment } from "../config/homeDirectory.js";
 import { absoluteCallerPath } from "../filesystem/callerPath.js";
@@ -7,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { lt, valid } from "semver";
 
 import { PRODUCT_IDENTITY } from "../identity.js";
-import { ArtifactResourceScope } from "../resources/index.js";
+import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { safeParseJson } from "../domain/safeJson.js";
 import {
@@ -20,7 +19,6 @@ import {
 } from "./Update.js";
 import { planIntegrationMaintenance } from "./UpdateMaintenance.js";
 import { UpdateCommandRunner } from "./UpdateCommandRunner.js";
-import { errorMessage } from "../kernel/errorMessage.js";
 
 /** npm filesystem queries used to identify the installation being updated. */
 export interface NpmInstallationHost {
@@ -146,7 +144,7 @@ const INVALID_NPM_RELEASE_METADATA =
   "Invalid npm release metadata: expected a version string or a single-element version array.";
 
 /** bun info arguments for dist-tags.latest; Bun resolves its configured registry. */
-const BUN_LATEST_VERSION_COMMAND: readonly string[] = [
+export const BUN_LATEST_VERSION_COMMAND: readonly string[] = [
   "bun",
   "info",
   PRODUCT_IDENTITY.packageName,
@@ -175,7 +173,7 @@ const npmLatestVersionCommand = (
  */
 const parseNpmLatestVersion = (metadata: string): Result<string, string> => {
   const decoded = safeParseJson(metadata);
-  if (!decoded.ok) return decoded;
+  if (!decoded.ok) return err(decoded.error);
   const version = readNpmLatestVersion(decoded.value);
   return version === undefined
     ? err(INVALID_NPM_RELEASE_METADATA)
@@ -241,7 +239,6 @@ export const systemUpdateHost = (
   packageRoot = fileURLToPath(new URL("../..", import.meta.url)),
   home: string | undefined = undefined,
   environment: Readonly<NodeJS.ProcessEnv> = process.env,
-  platform: NodeJS.Platform = HOST_PLATFORM.platform,
 ): UpdateHost => {
   const resources = new ArtifactResourceScope();
   const commands = new UpdateCommandRunner();
@@ -254,7 +251,7 @@ export const systemUpdateHost = (
     installation: async () =>
       (await detectBunInstallation(
         packageRoot,
-        bunGlobalDirectory(environment, platform),
+        bunGlobalDirectory(environment, process.platform),
         { canonicalPath: realpath, isFile },
       )) ??
       detectNpmInstallation(packageRoot, {
@@ -324,14 +321,14 @@ export const systemUpdateHost = (
     },
     planMaintenance: (installation) =>
       planIntegrationMaintenance(
-        home ?? homeDirectoryFromEnvironment(environment, platform),
+        home ?? homeDirectoryFromEnvironment(environment, process.platform),
         join(installation.packageRoot, "scripts", "rea.mjs"),
         environment,
         async (command) => {
           const result = await commands.runProbe(command, environment);
           return result.ok ? result : err(result.error.detail);
         },
-        { platform, resources },
+        resources,
       ),
     close: async () => {
       const results = await Promise.allSettled([
@@ -339,7 +336,13 @@ export const systemUpdateHost = (
         resources.close(),
       ]);
       const failures = results.flatMap((result) =>
-        result.status === "rejected" ? [errorMessage(result.reason)] : [],
+        result.status === "rejected"
+          ? [
+              result.reason instanceof Error
+                ? result.reason.message
+                : String(result.reason),
+            ]
+          : [],
       );
       return failures.length === 0
         ? undefined

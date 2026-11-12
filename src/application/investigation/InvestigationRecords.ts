@@ -10,11 +10,7 @@ import type {
   UpdateUnknownInput,
 } from "../../domain/residualUnknown.js";
 import type { Result } from "../../domain/result.js";
-import {
-  EvidenceLedger,
-  type EvidenceImportDelta,
-  type EvidenceRecordDelta,
-} from "./EvidenceLedger.js";
+import { EvidenceLedger, type EvidenceImportDelta } from "./EvidenceLedger.js";
 import { unknownMutationEvidence } from "./UnknownEvidence.js";
 import type {
   EvidenceReader,
@@ -74,13 +70,6 @@ export class InvestigationRecords
     evidence: Evidence,
   ): Result<"added" | "duplicate", AnalysisError> {
     return this.#evidence.record(evidence);
-  }
-
-  /** Return the ledger's actual metadata delta without inventing provenance. */
-  recordEvidenceWithMetadata(
-    evidence: Evidence,
-  ): Result<EvidenceRecordDelta, AnalysisError> {
-    return this.#evidence.recordWithMetadata(evidence);
   }
 
   /** Check one semantic Evidence ID without exposing stored values. */

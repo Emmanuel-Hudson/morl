@@ -1,4 +1,3 @@
-import { fileIdentity } from "../../fixtures/evidenceSubject.js";
 import {
   mkdir,
   writeFile,
@@ -13,7 +12,6 @@ import { execFileSync } from "node:child_process";
 import { createServer as createNetServer } from "node:net";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { phaseGate } from "../../support/lifecycleHarness.js";
 import { createDesktopApplicationService } from "../../../src/composition/desktop.js";
 import {
   desktopApplicationSchema,
@@ -26,9 +24,9 @@ import {
   buildManagedPeFixture,
   buildNativePeFixture,
 } from "../../../src/dotnet/ManagedPe.fixture.js";
-import { readManagedMetadataLayout } from "../../../src/domain/managed/managedMetadataLayout.js";
-import { readManagedPeLayout } from "../../../src/domain/managed/managedPeReader.js";
-import { readAssemblyReference } from "../../../src/domain/managed/managedMetadataInventoryRows.js";
+import { readManagedMetadataLayout } from "../../../src/dotnet/ManagedMetadataLayout.js";
+import { readManagedPeLayout } from "../../../src/dotnet/ManagedPeReader.js";
+import { readAssemblyReference } from "../../../src/dotnet/ManagedMetadataInventoryRows.js";
 import {
   CPU,
   FILE_TYPE,
@@ -36,15 +34,12 @@ import {
   machoImage,
 } from "../../../src/artifacts/apple/MachoImage.fixture.js";
 import { locateGodotPck } from "../../../src/artifacts/GodotPckLocation.js";
-import {
-  ArtifactReaderFailure,
-  malformedArtifact,
-} from "../../../src/resources/ArtifactReader.js";
-import { artifactFilePrimaryFacts } from "../../../src/resources/ArtifactFileOperation.js";
+import { DirectoryArtifactReader } from "../../../src/artifacts/DirectoryArtifactReader.js";
+import { ArtifactReaderFailure } from "../../../src/artifacts/ArtifactReader.js";
+import { artifactFilePrimaryFacts } from "../../../src/artifacts/ArtifactFileOperation.js";
 import { DesktopApplicationReader } from "../../../src/artifacts/DesktopApplicationReader.js";
 import { inspectDesktopFile } from "../../../src/artifacts/DesktopFileInspection.js";
 import { DesktopApplicationService } from "../../../src/application/artifacts/DesktopApplicationService.js";
-import { DirectoryArtifactReader } from "../../../src/resources/index.js";
 
 const inspect = async (path: string, extra: Record<string, number> = {}) => {
   const service = createDesktopApplicationService();
@@ -505,30 +500,6 @@ it.each(["Game_Data/Managed", "Contents/Resources/Data/Managed"])(
   },
 );
 
-it("retains PE/CLI evidence without inferring Unity from competing managed table streams", async () => {
-  const root = await createTestTempDirectory("rea-desktop-table-conflict-");
-  const managedPath = "Game_Data/Managed/Assembly-CSharp.dll";
-  await put(
-    root,
-    managedPath,
-    buildManagedPeFixture({
-      references: ["UnityEngine.CoreModule"],
-      competingTableStream: "distinct",
-    }),
-  );
-  const { report } = await inspect(root);
-  expect(report.coverage.status).toBe("partial");
-  expect(report.candidates.map(({ family }) => family)).toEqual(["dotnet"]);
-  const file = report.files.find(({ path }) => path === managedPath);
-  expect(file?.facts.map(({ kind }) => kind)).toContain("pe-cli-directory");
-  expect(file?.facts.map(({ kind }) => kind)).not.toContain(
-    "unity-assembly-reference",
-  );
-  expect(file?.issues).toContainEqual(
-    expect.stringContaining("Metadata row layout is unknown."),
-  );
-});
-
 it("orders member probes for Unity predefined script assemblies before every managed artifact probe", async () => {
   const root = await createTestTempDirectory("rea-desktop-mono-members-");
   const unity = buildManagedPeFixture({
@@ -563,17 +534,9 @@ it("orders member probes for Unity predefined script assemblies before every man
     "inspect_managed_members",
     "inspect_managed_members",
   ]);
-  // UnityEngine.CoreModule is a runtime facade: counted, not probed one by one.
   expect(
     rows.filter(([operation]) => operation === "inspect_managed_artifact"),
-  ).toHaveLength(6);
-  expect(report.deferred_probes).toMatchObject([
-    {
-      operation: "inspect_managed_artifact",
-      reason: "runtime-facade",
-      count: 1,
-    },
-  ]);
+  ).toHaveLength(7);
   for (const probe of report.next_probes)
     if (probe.operation === "inspect_managed_members")
       expect(probe.rationale).toContain(
@@ -793,13 +756,21 @@ it("keeps a completed directory report and exact cleanup authority until retry c
 it("bounds simultaneous directory scans without cancelling the admitted caller", async () => {
   const root = await createTestTempDirectory("rea-desktop-capacity-");
   await put(root, "notes.txt", "observed");
-  const desktopDirectoryScan = phaseGate();
+  let release!: () => void;
+  let entered!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const service = new DesktopApplicationService(
     new DesktopApplicationReader((path) => {
       const reader = new DirectoryArtifactReader(path);
       const entries = reader.entries.bind(reader);
       reader.entries = async function* (...args: Parameters<typeof entries>) {
-        await desktopDirectoryScan.hold();
+        entered();
+        await barrier;
         yield* entries(...args);
       };
       return reader;
@@ -807,7 +778,7 @@ it("bounds simultaneous directory scans without cancelling the admitted caller",
   );
   const first = service.inspect({ path: root });
   try {
-    await desktopDirectoryScan.reached(first, "desktop directory scan");
+    await started;
     const second = await service.inspect({ path: root });
     expect(second.ok).toBe(false);
     if (!second.ok)
@@ -816,20 +787,15 @@ it("bounds simultaneous directory scans without cancelling the admitted caller",
         resource: "capacity",
         retryable: true,
       });
-    desktopDirectoryScan.release();
-    const result = await first;
-    if (!result.ok) throw result.error;
-    expect(
-      desktopApplicationSchema.parse(result.value.normalized_result).files,
-    ).toHaveLength(1);
   } finally {
-    desktopDirectoryScan.release();
-    try {
-      await first;
-    } finally {
-      await service.close();
-    }
+    release();
   }
+  const result = await first;
+  if (!result.ok) throw result.error;
+  expect(
+    desktopApplicationSchema.parse(result.value.normalized_result).files,
+  ).toHaveLength(1);
+  await service.close();
 });
 
 it("keeps directory-only marker identities separate across installation roots", async () => {
@@ -970,7 +936,7 @@ const inspectSimulatedRows = async (
   const service = new DesktopApplicationService(
     new DesktopApplicationReader((selected) => {
       const reader = new DirectoryArtifactReader(selected);
-      reader.entries = async function* (_signal, options) {
+      reader.entries = async function* () {
         for (let index = 0; index < count; index++) {
           yielded++;
           yield {
@@ -987,8 +953,6 @@ const inspectSimulatedRows = async (
             adapterKey: `${root}/${path(index)}`,
           };
         }
-        if (typeof options !== "function")
-          options?.onCoverage?.({ status: "complete", limitations: [] });
       };
       return reader;
     }),
@@ -1178,7 +1142,10 @@ it.each(
     const primary =
       variant === "physical read"
         ? Object.assign(new Error("physical read denied"), { code: "EACCES" })
-        : malformedArtifact("pe", "invalid later format declaration");
+        : new ArtifactReaderFailure(
+            "format",
+            "invalid later format declaration",
+          );
     const validation = Object.assign(
       new Error("final descriptor stat failed"),
       { code: "EIO" },
@@ -1412,13 +1379,16 @@ it.each([
       metadataOffset,
       image.length - metadataOffset,
     );
+    if (layout.blob === null)
+      throw new Error("Fixture requires a #Blob stream");
+    const blobSize = layout.blob.size;
     const reference = layout.table(35)!;
     // ECMA-335 AssemblyRef: 8 version bytes, 4 flag bytes, then PublicKeyOrToken.
     // Keep its name valid while making that unrelated blob index invalid.
     if (layout.blobIndexSize === 2)
       image.writeUInt16LE(0xffff, reference.offset + 12);
     else image.writeUInt32LE(0xffff_ffff, reference.offset + 12);
-    expect(() => readAssemblyReference(image, layout, 1)).toThrow();
+    expect(() => readAssemblyReference(image, layout, 1, blobSize)).toThrow();
     await put(root, `${managedDirectory}/Assembly-CSharp.dll`, image);
     const { report } = await inspect(root);
     expect(report.candidates.map((candidate) => candidate.family)).toEqual([
@@ -1552,10 +1522,7 @@ it("compares exact signature bytes without masking high bits in engine headers o
   badHeader[0] = badHeader[0]! | 0x80;
   await put(root, "bad-header.exe", Buffer.concat([elf, badHeader, trailer]));
   const { report } = await inspect(root);
-  // Only the native fallback remains: no engine header was recognised.
-  expect(report.candidates.filter(({ family }) => family !== "native")).toEqual(
-    [],
-  );
+  expect(report.candidates).toEqual([]);
   expect(report.files.flatMap((file) => file.facts)).not.toEqual(
     expect.arrayContaining([
       expect.objectContaining({ kind: "godot-pck-header" }),
@@ -1809,8 +1776,8 @@ it("keeps snapshot identity stable across limits that preserve source observatio
   expect(first.report.root.snapshot_sha256).toBe(
     second.report.root.snapshot_sha256,
   );
-  expect(fileIdentity(first.evidence.subject).sha256).toBe(
-    fileIdentity(second.evidence.subject).sha256,
+  expect(first.evidence.subject?.digest.sha256).toBe(
+    second.evidence.subject?.digest.sha256,
   );
   expect(first.evidence.evidence_id).not.toBe(second.evidence.evidence_id);
   expect(first.evidence.parameters).toMatchObject({

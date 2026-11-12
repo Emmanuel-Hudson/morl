@@ -1,10 +1,4 @@
-import { expect, it, vi } from "vitest";
-
-const processList = vi.hoisted(() => vi.fn());
-vi.mock("./ExecFileOutput.js", async (original) => ({
-  ...(await original<typeof import("./ExecFileOutput.js")>()),
-  execFileOutput: processList,
-}));
+import { expect, it } from "vitest";
 
 import { AnalysisOutputError } from "../domain/analysisErrorCore.js";
 import { ExecFileOutputCancelledError } from "./ExecFileOutput.js";
@@ -27,8 +21,17 @@ it.each(
     const controller = new AbortController();
     controller.abort(reason);
     const native = new ExecFileOutputCancelledError(reason);
-    processList.mockReset().mockRejectedValue(native);
-    const host = createSystemProcessOwnershipHost("linux", {});
+    const reads: { command: string; signal: AbortSignal | undefined }[] = [];
+    const host = createSystemProcessOwnershipHost(
+      "linux",
+      {},
+      {
+        execFileOutput: async (command, _arguments, options) => {
+          reads.push({ command, signal: options?.signal });
+          throw native;
+        },
+      },
+    );
     const pending =
       route === "list"
         ? host.listProcesses(controller.signal)
@@ -39,9 +42,9 @@ it.each(
       throw failure;
     expect(failure.reason).toBe(reason);
     expect(failure.cause).toBe(native);
-    expect(processList).toHaveBeenCalledTimes(1);
-    expect(processList.mock.calls[0]?.[0]).toMatch(/(?:^|\/)ps$/u);
-    expect(processList.mock.calls[0]?.[2]?.signal).toBe(controller.signal);
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.command).toBe("ps");
+    expect(reads[0]?.signal).toBe(controller.signal);
   },
 );
 
@@ -57,8 +60,15 @@ it.each(routes)(
       },
     );
     controller.abort(physical);
-    processList.mockReset().mockRejectedValue(physical);
-    const host = createSystemProcessOwnershipHost("linux", {});
+    const host = createSystemProcessOwnershipHost(
+      "linux",
+      {},
+      {
+        execFileOutput: async () => {
+          throw physical;
+        },
+      },
+    );
     const pending =
       route === "list"
         ? host.listProcesses(controller.signal)

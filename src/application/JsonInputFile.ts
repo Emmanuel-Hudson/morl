@@ -1,6 +1,4 @@
-import { strictUtf8Decoder } from "../domain/strictUtf8.js";
 import { constants } from "node:buffer";
-import { isAbortWithReason } from "../process/SignalAbort.js";
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
@@ -25,13 +23,13 @@ import {
   RegularFileChangedError,
   RegularFileOperationCancelled,
 } from "../filesystem/RegularFile.js";
-import type { ArtifactResourceScope } from "../resources/index.js";
+import type { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
 import { sealOwnedJsonInput } from "./OwnedJsonInput.js";
 import {
   RegularFileReadFailure,
   withRegularFile,
   type RegularFileReadOptions,
-} from "../process/RegularFileRead.js";
+} from "./RegularFileRead.js";
 import {
   JSON_BYTE_ORDER_MARK_MESSAGE,
   JSON_INPUT_RESOURCE_REMEDIATION,
@@ -41,7 +39,6 @@ import {
   AnalysisInputError,
   AnalysisResourceConstraintError,
 } from "../domain/analysisErrorCore.js";
-import { hostRangeErrorKind } from "../domain/parseFailure.js";
 import { err, ok, type Result } from "../domain/result.js";
 
 type JsonInputFileFailure =
@@ -140,7 +137,14 @@ const isOwnedJsonPipelineCancellation = (
   try {
     while (pending.length > 0) {
       const current = pending.pop();
-      if (isAbortWithReason(current, cancellation)) {
+      if (
+        current === cancellation ||
+        (current instanceof Error &&
+          current.name === "AbortError" &&
+          "code" in current &&
+          current.code === "ABORT_ERR" &&
+          current.cause === cancellation)
+      ) {
         owned = true;
         continue;
       }
@@ -528,9 +532,9 @@ const jsonReadFailure = (
   )
     return cause;
   if (
-    hostRangeErrorKind(cause) === "host-capacity" &&
     cause instanceof Error &&
-    (cause.message === "Invalid string length" ||
+    ((cause instanceof RangeError &&
+      cause.message === "Invalid string length") ||
       ("code" in cause && cause.code === "ERR_STRING_TOO_LONG"))
   )
     return new AnalysisResourceConstraintError(
@@ -713,7 +717,7 @@ async function* decodedChunks(
   observe?: (bytes: Uint8Array) => void,
   physicalRead: JsonInputPhysicalReadObservation = {},
 ): AsyncGenerator<string> {
-  const decoder = strictUtf8Decoder("preserve");
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let leading = true;
   const checked = (text: string): string => {
     if (leading && text.length > 0) {

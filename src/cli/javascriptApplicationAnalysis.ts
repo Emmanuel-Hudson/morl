@@ -1,13 +1,9 @@
-import { z } from "zod";
-import type { ContractCommandContext } from "./contractCommand.js";
-import type { AnalysisViewRequest } from "../domain/analysisView/analysisViewRequest.js";
+import type { AnalysisViewRequest } from "../domain/analysisView/analysisView.js";
 import { publishCliAnalysisEvidence } from "./analysisEvidenceDelivery.js";
 import { JAVASCRIPT_APPLICATION_PROVIDER } from "../domain/investigationProviders.js";
-import { createProgressReporter } from "../ports/ProgressReporter.js";
-import {
-  ArtifactReaderFailure,
-  ArtifactResourceScope,
-} from "../resources/index.js";
+import { createProgressReporter } from "../application/ProgressReporter.js";
+import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
+import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
 import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
 import { completeProviderEvidence } from "../application/ProviderOperationExecution.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
@@ -15,9 +11,7 @@ import type { JsonValue } from "../domain/jsonValue.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import { analysisInputErrorFromIssues } from "../domain/inputIssueProjection.js";
 import { javaScriptSourcePathsSchema } from "../domain/javascript/javascriptSourceSelection.js";
-import { parseCliJsonInput } from "./cliJsonInput.js";
-import { writeCliProgressLine } from "./cliProgress.js";
-import { ownCliProcessResource } from "./cliResources.js";
+import { parseCliJsonInput } from "../cliJsonInput.js";
 
 const OPERATION = "analyze_javascript_application";
 
@@ -95,9 +89,10 @@ export class CliJavaScriptAnalysisHost {
 /** Process CLI host used when a caller does not pass its own host. */
 const processJavaScriptAnalysis = new CliJavaScriptAnalysisHost();
 
-ownCliProcessResource("javascript-analysis", () =>
-  processJavaScriptAnalysis.close(),
-);
+/** Stop the process-owned JavaScript worker. */
+export const closeCliJavaScriptResources = (
+  host: CliJavaScriptAnalysisHost = processJavaScriptAnalysis,
+): Promise<void> => host.close();
 
 /** Execute the shared CLI boundary for static JavaScript analysis. */
 export const runCliJavaScriptApplicationAnalysis = async (
@@ -105,26 +100,22 @@ export const runCliJavaScriptApplicationAnalysis = async (
   environment: Readonly<Record<string, string | undefined>>,
   signal?: AbortSignal,
   delivery?: {
-    readonly detail: "complete" | "summary" | undefined;
+    readonly detail: "complete" | "summary";
     readonly evidenceOutput: string | undefined;
     readonly view?: AnalysisViewRequest;
   },
   host: CliJavaScriptAnalysisHost = processJavaScriptAnalysis,
 ): Promise<JsonValue> => {
-  const [{ analyzeJavaScriptApplication }, { javascriptSourceAnalysis }] =
-    await Promise.all([
-      import("../application/javascript/JavaScriptApplicationService.js"),
-      import("../composition/javascriptSourceAnalysis.js"),
-    ]);
+  const { analyzeJavaScriptApplication } =
+    await import("../application/javascript/JavaScriptApplicationService.js");
   const progress = createProgressReporter(
     async (update) => {
-      writeCliProgressLine(update);
+      process.stderr.write(`${JSON.stringify({ rea_progress: update })}\n`);
     },
     { minimumIntervalMs: 0 },
   );
   const resources = host.scope();
   const result = await analyzeJavaScriptApplication(input, resources, {
-    sourceAnalysis: javascriptSourceAnalysis,
     environment,
     progress,
     ...(signal === undefined ? {} : { signal }),
@@ -169,6 +160,7 @@ export const runCliJavaScriptApplicationAnalysis = async (
       : finalized.error
     : publishCliAnalysisEvidence(finalized, {
         ...delivery,
+        providerId: JAVASCRIPT_APPLICATION_PROVIDER.id,
         operation: "analyze_javascript_application",
         signal: signal ?? new AbortController().signal,
       });
@@ -180,83 +172,3 @@ const cliError = (
   error: "JavaScript application analysis failed",
   ...projectAnalysisError(error),
 });
-
-/**
- * How the CLI spells `analyze_javascript_application` beyond its contract:
- * the target positional, the artifact-format and source-path names, and the
- * options whose values may be JSON files rather than argv text.
- */
-export const javaScriptApplicationCliProjection = (target: string) =>
-  ({
-    positionals: ["input_path"],
-    callerPaths: ["input_path"],
-    fields: {
-      input_path: { name: "path", description: target },
-      format: {
-        name: "artifactFormat",
-        description: "Application artifact format",
-      },
-      source_paths: { name: "sourcePath" },
-      integrity_policy: {
-        description:
-          "Behavior when declared application integrity does not match",
-      },
-      semantic_precision: {
-        description:
-          "Inline JSON or JSON file with per-source semantic_precision evaluator budgets; independent of graph retention and worker memory.",
-      },
-      semantic_analysis: {
-        description:
-          "complete (default) builds semantic analysis for every selected source; structure-only returns static and application-graph facts without semantic analysis.",
-      },
-    },
-    jsonInputs: {
-      semantic_precision:
-        "semanticPrecision must be inline JSON or a JSON file path",
-    },
-    cliOptions: {
-      sourcePathsJson: z
-        .string()
-        .min(1)
-        .optional()
-        .describe(
-          "Inline JSON array or JSON file path of exact inventoried file paths relative to the application root, selected after any --source-path values. Use a file for selections that exceed the host command-line limit.",
-        ),
-    },
-  }) as const;
-
-/**
- * Run `analyze_javascript_application` on its admitted contract input,
- * adding the file-backed source selection and
- * delivering Evidence as the caller selected.
- */
-export const runJavaScriptApplicationCommand =
-  (environment: Readonly<Record<string, string | undefined>>) =>
-  async (
-    input: object & { readonly source_paths?: readonly string[] | undefined },
-    {
-      signal,
-      delivery,
-      cliOptions,
-    }: ContractCommandContext<{
-      readonly sourcePathsJson?: string | undefined;
-    }>,
-  ): Promise<JsonValue> => {
-    const sourcePaths = await cliJavaScriptSourcePaths(
-      input.source_paths,
-      cliOptions.sourcePathsJson,
-      signal,
-    );
-    if (!sourcePaths.ok) return sourcePaths.error;
-    return runCliJavaScriptApplicationAnalysis(
-      {
-        ...input,
-        ...(sourcePaths.value === undefined
-          ? {}
-          : { source_paths: sourcePaths.value }),
-      },
-      environment,
-      signal,
-      delivery,
-    );
-  };

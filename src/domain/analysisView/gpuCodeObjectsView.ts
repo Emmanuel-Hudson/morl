@@ -12,7 +12,6 @@ import {
   type GpuCodeObjects,
 } from "../gpu/gpuCodeObjects.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
-import { filterSet } from "./selectViewRows.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
   ownedView,
@@ -21,12 +20,11 @@ import {
 } from "./analysisViewShape.js";
 import {
   ANALYSIS_VIEW_PAGE_BUDGET_RECOVERY,
-  invalidAnalysisViewSubject,
-  invalidAnalysisView,
+  analysisViewInputError,
 } from "./analysisViewErrors.js";
 import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import {
-  boundedViewLimitations,
+  boundedViewMessages,
   completeWithinViewCoverage,
   pageViewCoverage,
 } from "./analysisViewCoverage.js";
@@ -34,7 +32,6 @@ import { err, ok, type Result } from "../result.js";
 import type { JsonValue } from "../jsonValue.js";
 import { jsonValueByteLength } from "../jsonValueByteLength.js";
 import { AnalysisResourceConstraintError } from "../analysisErrorCore.js";
-import { evidenceFileTarget } from "../evidence.js";
 export const gpuCodeObjectsViewRequestSchema = z.discriminatedUnion(
   "collection",
   [
@@ -65,16 +62,24 @@ export const gpuCodeObjectsSummarySchema = gpuCodeObjectsObjectSchema
   });
 export const gpuCodeObjectsItemsSchema = z.union([
   z.array(
-    gpuObjectSchema.partial().required({
-      id: true,
-      kind: true,
-      target: true,
-      location: true,
-      metadata_location: true,
-      payload_target: true,
-      target_consistency: true,
-      inspection: true,
-    }),
+    gpuObjectSchema
+      .partial()
+      .required({
+        id: true,
+        kind: true,
+        target: true,
+        location: true,
+        metadata_location: true,
+        payload_target: true,
+        target_consistency: true,
+        inspection: true,
+      })
+      .extend({
+        // Source defaults qualify historical full rows, never omitted page columns.
+        amd_target_metadata: gpuObjectSchema.shape.amd_target_metadata
+          .removeDefault()
+          .optional(),
+      }),
   ),
   z.array(
     gpuKernelSchema.partial().required({
@@ -200,10 +205,19 @@ const readGpuFacts = (
     };
     if (reusable) checkedGpu.set(report, checked);
   }
-  const subject = evidenceFileTarget(parent);
-  if (subject != null && subject.sha256 !== checked.report.artifact.sha256)
-    return invalidAnalysisViewSubject(
-      "GPU Evidence subject does not match its recorded artifact",
+  const subject = parent.subject;
+  if (
+    subject != null &&
+    subject.digest.sha256 !== checked.report.artifact.sha256
+  )
+    return err(
+      analysisViewInputError([
+        {
+          path: ["source", "subject"],
+          reason: "invalid_value",
+          message: "GPU Evidence subject does not match its recorded artifact",
+        },
+      ]),
     );
   return ok(checked);
 };
@@ -215,8 +229,14 @@ export const projectGpuCodeObjectsView = (
     SummaryAnalysisView | z.output<typeof gpuCodeObjectsViewRequestSchema>
   >(admitted, "summary", "gpu-code-objects");
   if (view === undefined)
-    return invalidAnalysisView(
-      "GPU Evidence supports summary and gpu-code-objects pages",
+    return err(
+      analysisViewInputError([
+        {
+          path: ["view"],
+          reason: "invalid_value",
+          message: "GPU Evidence supports summary and gpu-code-objects pages",
+        },
+      ]),
     );
   const parsed = readGpuFacts(parent);
   if (!parsed.ok) return parsed;
@@ -226,7 +246,11 @@ export const projectGpuCodeObjectsView = (
     parent_operation: "inspect_gpu_code_objects" as const,
     parent_digest: parent.evidenceId.slice(3),
     artifact: { path: report.artifact.path, sha256: report.artifact.sha256 },
-    limitations: boundedViewLimitations(parent, report.limitations),
+    limitations: boundedViewMessages(
+      [...parent.limitations, ...report.limitations],
+      parent.evidenceId,
+      "limitations",
+    ),
     unknowns: [
       "GPU execution, runtime compatibility and host launch sites were not inspected.",
       ...(report.coverage.payloads !== "complete"
@@ -242,7 +266,10 @@ export const projectGpuCodeObjectsView = (
       view,
       ...shared,
       summary: { ...summary, limitations: shared.limitations },
-      coverage: completeWithinViewCoverage(report.objects.length),
+      coverage: completeWithinViewCoverage(
+        report.objects.length,
+        report.objects.length,
+      ),
     });
   }
   if (view.collection === "ptx") {
@@ -250,9 +277,15 @@ export const projectGpuCodeObjectsView = (
       (row) => row.object_id === view.object_id,
     );
     if (artifact === undefined)
-      return invalidAnalysisView(
-        "No retained PTX artifact exists for this object; inspect a selected PTX payload with analysis kernels",
-        "object_id",
+      return err(
+        analysisViewInputError([
+          {
+            path: ["view", "object_id"],
+            reason: "invalid_value",
+            message:
+              "No retained PTX artifact exists for this object; inspect a selected PTX payload with analysis kernels",
+          },
+        ]),
       );
     const end = Math.min(artifact.text.length, view.offset + view.limit);
     const split = (offset: number): boolean =>
@@ -261,8 +294,15 @@ export const projectGpuCodeObjectsView = (
       /[\uD800-\uDBFF]/u.test(artifact.text[offset - 1]!) &&
       /[\uDC00-\uDFFF]/u.test(artifact.text[offset]!);
     if (split(view.offset) || split(end))
-      return invalidAnalysisView(
-        "PTX text page must end and start on Unicode scalar boundaries; offsets use UTF-16 code units",
+      return err(
+        analysisViewInputError([
+          {
+            path: ["view"],
+            reason: "invalid_value",
+            message:
+              "PTX text page must end and start on Unicode scalar boundaries; offsets use UTF-16 code units",
+          },
+        ]),
       );
     const text = artifact.text.slice(view.offset, end);
     if (jsonValueByteLength(text, 1024 * 1024) > 1024 * 1024)
@@ -297,8 +337,9 @@ export const projectGpuCodeObjectsView = (
       ),
     });
   }
-  const targets = filterSet(view.targets);
-  const ids = filterSet(view.ids);
+  const targets =
+    view.targets === undefined ? undefined : new Set(view.targets);
+  const ids = view.ids === undefined ? undefined : new Set(view.ids);
   const objectIds =
     view.collection === "kernels" && view.object_ids !== undefined
       ? new Set(view.object_ids)

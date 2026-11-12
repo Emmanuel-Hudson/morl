@@ -1,7 +1,7 @@
-import { packageVerifierHomeEnvironment } from "./verify-package-home.mjs";
 import { createPackageVerifierCommands } from "./lib/verify-package-commands.mjs";
 import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -13,7 +13,6 @@ import {
   verifyInstalledCanaryPackage,
 } from "./lib/release-package-canary.mjs";
 import { completeVerifierRun, createVerifierRun } from "./lib/verifier-run.mjs";
-import { VerifierFixture } from "./lib/verifier-fixture.mjs";
 
 const verifierRun = createVerifierRun();
 
@@ -25,19 +24,17 @@ if (
 )
   throw new Error("Usage: node scripts/verify-published-package.mjs <version>");
 
-// npm and the package's children write beneath the root, as under the former mkdtemp.
-const fixture = await VerifierFixture.open({
-  prefix: "rea-published-canary-",
-  private: false,
-});
-const canaryRoot = fixture.path;
+const canaryRoot = await mkdtemp(join(tmpdir(), "rea-published-canary-"));
 const serverEnvironment = {
   ...process.env,
   npm_config_cache: join(canaryRoot, "npm-cache"),
 };
+delete serverEnvironment.HOPPER_TARGET_PATH;
 const commands = await createPackageVerifierCommands({
-  // The package command owner releases the fixture after its commands close.
-  workspace: { path: canaryRoot, close: () => fixture.release() },
+  workspace: {
+    path: canaryRoot,
+    close: () => rm(canaryRoot, { recursive: true, force: true }),
+  },
 });
 let surface;
 let update;
@@ -77,7 +74,20 @@ async function verifyPublishedUpdate({
   const home = join(canaryRoot, "update-home");
   const environment = {
     ...process.env,
-    ...packageVerifierHomeEnvironment(home),
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
+    CLAUDE_CONFIG_DIR: home,
+    CODEX_HOME: join(home, ".codex"),
+    COPILOT_HOME: join(home, ".copilot"),
+    GROK_HOME: join(home, ".grok"),
+    SAND_DATA_ROOT: join(home, ".grokbot"),
+    OMP_PROFILE: undefined,
+    PI_CODING_AGENT_DIR: undefined,
+    PI_CONFIG_DIR: undefined,
+    PI_PROFILE: undefined,
+    XDG_CONFIG_HOME: join(home, ".config"),
     OPENCODE_CONFIG: join(home, ".config", "opencode", "opencode.json"),
     npm_config_cache: join(canaryRoot, "npm-cache"),
     npm_config_prefix: prefix,
@@ -89,7 +99,8 @@ async function verifyPublishedUpdate({
     environment,
   );
 
-  await commands.execNpm(
+  await commands.exec(
+    "npm",
     [
       "install",
       "--global",
@@ -107,7 +118,7 @@ async function verifyPublishedUpdate({
   );
 
   const npmRoot = (
-    await commands.execNpm(["root", "--global"], {
+    await commands.exec("npm", ["root", "--global"], {
       cwd: canaryRoot,
       env: environment,
       timeout: 30000,
@@ -175,7 +186,8 @@ if (result.status === "failed") process.exitCode = 1;
 }
 
 async function findPreviousPublishedVersion(targetVersion, cwd, environment) {
-  const { stdout } = await commands.execNpm(
+  const { stdout } = await commands.exec(
+    "npm",
     ["view", "rea-agents", "versions", "--json"],
     { cwd, env: environment, timeout: 30000, maxBuffer: 16 * 1024 * 1024 },
   );

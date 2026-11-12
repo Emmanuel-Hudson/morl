@@ -1,4 +1,3 @@
-import { appendToMapList } from "../appendToMapList.js";
 import { nativeExportCorrespondenceKey } from "./javascriptNativeExportFacts.js";
 import { canonicalJson } from "../comparisonSemantics.js";
 import {
@@ -156,7 +155,9 @@ const nodesByKey = (
   for (const node of nodes) {
     const key = keyFor(node);
     if (key === null) continue;
-    appendToMapList(output, key, node);
+    const group = output.get(key);
+    if (group === undefined) output.set(key, [node]);
+    else group.push(node);
   }
   return output;
 };

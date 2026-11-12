@@ -7,7 +7,7 @@ import { evaluateSemanticExpressionProvenance } from "./javascriptSemanticValues
 import {
   isUnmodifiedGlobalReference,
   isUnmodifiedImportMetaUrl,
-} from "./javascriptSemanticGlobalReference.js";
+} from "./javascriptSemanticAmbientWrites.js";
 import { unwrapJavaScriptExpression } from "./javascriptAstValues.js";
 import type { JavaScriptStaticPathIntrinsicQuery } from "./javascriptStaticAnalysisHelpers.js";
 

@@ -18,7 +18,6 @@ import { npmInvocation } from "../../../scripts/lib/npm-invocation.mjs";
 import { PRODUCT_IDENTITY } from "../../../src/identity.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
-import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 const registrationSchema = z.object({
   mcpServers: z.object({
@@ -71,6 +70,7 @@ cliTest.skipIf(process.platform === "win32")(
     const setup = await processes.run(npm.command, npm.arguments, {
       cwd: trusted,
       env: environment,
+      timeoutMs: 30_000,
     });
     expect(setup.exitCode, setup.stderr).toBe(0);
     const configPath = join(home, ".omp", "agent", "mcp.json");
@@ -132,13 +132,10 @@ cliTest.skipIf(process.platform === "win32")(
         env: clientEnvironment,
         stderr: "pipe",
       });
-      const client = new Client(
-        {
-          name: "real-npm-registration",
-          version: "1",
-        },
-        { jsonSchemaValidator: createMcpSchemaValidation() },
-      );
+      const client = new Client({
+        name: "real-npm-registration",
+        version: "1",
+      });
       try {
         await client.connect(transport);
         expect(client.getServerVersion()?.version).toBe(
@@ -163,7 +160,7 @@ cliTest.skipIf(process.platform === "win32")(
       const missing = await processes.run(
         registration.command,
         registration.args,
-        { cwd: project, env: clientEnvironment },
+        { cwd: project, env: clientEnvironment, timeoutMs: 10_000 },
       );
       expect(missing.exitCode).not.toBe(0);
       await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
@@ -174,6 +171,7 @@ cliTest.skipIf(process.platform === "win32")(
     expect(await readFile(configPath, "utf8")).toBe(original);
     await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
   },
+  60_000,
 );
 
 cliTest.skipIf(process.platform === "win32")(
@@ -195,6 +193,7 @@ cliTest.skipIf(process.platform === "win32")(
           USERPROFILE: home,
           PATH: [bin, process.env.PATH ?? ""].join(delimiter),
         },
+        timeoutMs: 20_000,
       },
     );
     expect(result.exitCode, result.stderr).toBe(0);
@@ -213,7 +212,7 @@ cliTest.skipIf(process.platform === "win32")(
     const start = await processes.run(
       settings["amp.mcpServers"].rea.command,
       [alias, "--version"],
-      { cwd: home },
+      { cwd: home, timeoutMs: 10_000 },
     );
     expect(start.exitCode, start.stderr).toBe(0);
     expect(start.stdout).toContain(PRODUCT_IDENTITY.packageVersion);

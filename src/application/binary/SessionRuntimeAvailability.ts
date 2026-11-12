@@ -1,7 +1,14 @@
 import type { AnalysisError } from "../../domain/analysisErrorBase.js";
 import { AnalysisCapabilityUnavailableError } from "../../domain/analysisErrorCore.js";
 import type { Result } from "../../domain/result.js";
-import type { CapabilityDescriptor } from "../../ports/AnalysisProvider.js";
+import type { CapabilityDescriptor } from "../AnalysisProvider.js";
+
+/** Failures of the provider adapter or process rather than of one request. */
+const PROVIDER_WIDE_FAILURES: ReadonlySet<string> = new Set([
+  "ProviderAdapterError",
+  "HopperProcessError",
+  "HopperStartError",
+]);
 
 interface Failure {
   readonly dispatch: number;
@@ -24,16 +31,18 @@ type RoutedOperation = Pick<
 >;
 
 /** Reason recorded for an operation's own refusal or provider-wide failure. */
-const runtimeFailureReason = (failure: AnalysisError): string | undefined => {
+export const runtimeFailureReason = (
+  failure: AnalysisError,
+): string | undefined => {
   if (failure._tag === "AnalysisCapabilityUnavailableError")
     return failure.userMessage ?? failure.message;
-  return failure.providerWide
+  return PROVIDER_WIDE_FAILURES.has(failure._tag)
     ? `${failure._tag}: ${failure.message}`
     : undefined;
 };
 
 /** Explain unavailability inferred for an operation no request failed for. */
-const inferredUnavailabilityReason = (
+export const inferredUnavailabilityReason = (
   providerId: string,
   failure: Pick<ProviderFailure, "operation" | "reason">,
 ): string =>
@@ -119,7 +128,7 @@ export class SessionRuntimeAvailability {
           result.error,
         );
       }
-      if (result.error.providerWide)
+      if (PROVIDER_WIDE_FAILURES.has(result.error._tag))
         provider.failure = newer(provider.failure, {
           dispatch,
           reason,

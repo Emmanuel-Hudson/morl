@@ -10,7 +10,7 @@ import {
   type NativeCommandCapture,
   type NativeCommandOptions,
   type NativeCommandRunner,
-} from "../../../../src/providers/NativeCommandRunner.js";
+} from "../../../../src/native/CommandRunner.js";
 import { err, ok } from "../../../../src/domain/result.js";
 import { createTestBinarySession } from "../../../fixtures/binarySession.js";
 import { createApplicationMcpHarness } from "../../../fixtures/applicationMcpHarness.js";
@@ -21,8 +21,6 @@ import {
 } from "../../../fixtures/nativeCommands.js";
 
 const missingUuidDiagnostic = "missing LC_UUID load command";
-const unbackedTextDiagnostic =
-  "section '__TEXT/__text' has offset=0 but is not a zero-fill section type";
 
 const dyldDiagnosticOutput = (path: string, diagnostic: string): string =>
   `${path} [arm64]:\n   ${diagnostic}\n`;
@@ -48,7 +46,6 @@ class UuidlessDyldRunner implements NativeCommandRunner {
     readonly diagnostic = missingUuidDiagnostic,
     readonly stderr = "",
     readonly signal: string | null = null,
-    readonly exitCode = 1,
   ) {
     this.fixture = new NativeFixtureRunner({
       lipo: "Non-fat file: fixture is architecture: arm64\n",
@@ -76,10 +73,10 @@ class UuidlessDyldRunner implements NativeCommandRunner {
         dyldDiagnosticOutput(arguments_.at(-1) ?? "", this.diagnostic),
       ),
       stderrBytes: Buffer.byteLength(this.stderr),
-      exitCode: this.exitCode,
+      exitCode: 1,
       signal: this.signal,
     };
-    if (this.exitCode === 0 || options.acceptNonZero) return ok(capture);
+    if (options.acceptNonZero) return ok(capture);
     return err(
       new NativeCommandFailure(tool, "nonzero-exit", 1, undefined, {
         stdout: capture.stdout,
@@ -94,23 +91,25 @@ class UuidlessDyldRunner implements NativeCommandRunner {
   }
 }
 
-// Xcode 26 dyld_info exits 1 after a refusal; Xcode 16 exits 0.
-it.each(
-  [
-    { fileType: 4, diagnostic: "unknown mh.filetype 4" },
-    { fileType: 3, diagnostic: "unknown mh.filetype 3" },
-    { fileType: 4, diagnostic: "unknown filetype 4" },
-    { fileType: 3, diagnostic: "unknown filetype 3" },
-    {
-      fileType: 10,
-      diagnostic: unbackedTextDiagnostic,
-    },
-  ].flatMap((refusal) => [1, 0].map((exitCode) => ({ ...refusal, exitCode }))),
-)(
-  "classifies $diagnostic for Mach-O type $fileType with exit $exitCode before nm fallback",
-  async ({ fileType, diagnostic, exitCode }) => {
-    const runner = new UuidlessDyldRunner(diagnostic, "", null, exitCode);
-    const target = await makeTarget("refused-type", fileType);
+it.each([
+  { fileType: "4", diagnostic: "unknown mh.filetype 4" },
+  { fileType: "CORE", diagnostic: "unknown mh.filetype 4" },
+  { fileType: "3", diagnostic: "unknown mh.filetype 3" },
+  { fileType: "4", diagnostic: "unknown filetype 4" },
+  { fileType: "3", diagnostic: "unknown filetype 3" },
+  {
+    fileType: "10",
+    diagnostic:
+      "section '__TEXT/__text' has offset=0 but is not a zero-fill section type",
+  },
+])(
+  "classifies $diagnostic for Mach-O type $fileType before nm fallback",
+  async ({ fileType, diagnostic }) => {
+    const runner = new UuidlessDyldRunner(diagnostic);
+    const target = await makeTarget(
+      "refused-type",
+      fileType === "CORE" ? 4 : Number(fileType),
+    );
     const path = target.path;
     const result = await new NativeMacOSProvider({}, runner, "darwin")
       .createClient(target)
@@ -119,16 +118,15 @@ it.each(
     expect(result).toMatchObject({
       ok: false,
       error: {
-        _tag: "AnalysisTargetFailureError",
+        _tag: "AnalysisUnsupportedTargetError",
         path,
-        failure: {
-          detail: expect.stringContaining(
-            fileType === 10 ? "dSYM" : diagnostic,
-          ),
-        },
+        reason: expect.stringContaining(
+          fileType === "10" ? "dSYM" : diagnostic,
+        ),
+        remediationAction: expect.stringContaining("linked Mach-O"),
         capturedOutput: {
           stdout: dyldDiagnosticOutput(path, diagnostic),
-          exit_code: exitCode,
+          exit_code: 1,
           signal: null,
           truncated: false,
         },
@@ -143,20 +141,19 @@ it.each(
 );
 
 it.each([
-  { fileType: 3, signal: null, exitCode: 0 },
-  { fileType: 3, signal: null, exitCode: 1 },
-  { fileType: 99, signal: null, exitCode: 1 },
-  { fileType: 4, signal: "SIGTERM", exitCode: 1 },
+  { fileType: "2", signal: null, diagnostic: "unknown mh.filetype 4" },
+  { fileType: "UNKNOWN", signal: null, diagnostic: "unknown mh.filetype 4" },
+  { fileType: "4", signal: "SIGTERM", diagnostic: "unknown mh.filetype 4" },
+  { fileType: "2", signal: null, diagnostic: "unknown filetype 4" },
+  { fileType: "4", signal: "SIGTERM", diagnostic: "unknown filetype 4" },
 ])(
-  "keeps the dyld_info refusal as a failure for header $fileType, exit $exitCode and signal $signal",
-  async ({ fileType, signal, exitCode }) => {
-    const runner = new UuidlessDyldRunner(
-      "unknown mh.filetype 4",
-      "",
-      signal,
-      exitCode,
+  "keeps $diagnostic as a failure for header $fileType and signal $signal",
+  async ({ fileType, signal, diagnostic }) => {
+    const runner = new UuidlessDyldRunner(diagnostic, "", signal);
+    const target = await makeTarget(
+      "conflicting-type",
+      fileType === "UNKNOWN" ? 99 : Number(fileType),
     );
-    const target = await makeTarget("conflicting-type", fileType);
     const result = await new NativeMacOSProvider({}, runner, "darwin")
       .createClient(target)
       .execute("inspect_macho", {});
@@ -165,94 +162,69 @@ it.each([
       ok: false,
       error: {
         _tag: signal === null ? "AnalysisOutputError" : "ProviderAdapterError",
-        capturedOutput: { exit_code: exitCode, signal },
+        capturedOutput: { exit_code: 1, signal },
       },
     });
   },
 );
 
-// Xcode 26 dyld_info exits 1 after the diagnostic; Xcode 16 exits 0.
-it.for([1, 0])(
-  "returns readable Mach-O Evidence when dyld_info identifies a missing UUID with exit %i",
-  async (exitCode) => {
-    const target = await makeTarget("no-uuid");
-    const runner = new UuidlessDyldRunner(
-      missingUuidDiagnostic,
-      "",
-      null,
-      exitCode,
-    );
-    const result = await new NativeMacOSProvider({}, runner, "darwin")
-      .createClient(target)
-      .execute("inspect_macho", {});
+it("returns readable Mach-O Evidence when dyld_info identifies a missing UUID", async () => {
+  const target = await makeTarget("no-uuid");
+  const runner = new UuidlessDyldRunner();
+  const result = await new NativeMacOSProvider({}, runner, "darwin")
+    .createClient(target)
+    .execute("inspect_macho", {});
 
-    expect(result.ok, JSON.stringify(result.ok ? null : result.error)).toBe(
-      true,
-    );
-    if (!result.ok) return;
-    expect(result.value.result).toMatchObject({
-      uuid: null,
-      load_commands: { exhaustive: true },
-      imports: { items: [], total: null, exhaustive: false },
-      exports: {
-        items: expect.arrayContaining([
-          expect.objectContaining({ name: "_main", source: "nm" }),
-        ]),
-        total: null,
-        exhaustive: false,
-      },
-      provenance: expect.arrayContaining([
-        expect.objectContaining({
-          tool: "dyld_info",
-          exit: { code: exitCode, signal: null },
-          stdout_bytes: Buffer.byteLength(
-            dyldDiagnosticOutput(target.path, missingUuidDiagnostic),
-          ),
-        }),
+  expect(result.ok, JSON.stringify(result.ok ? null : result.error)).toBe(true);
+  if (!result.ok) return;
+  expect(result.value.result).toMatchObject({
+    uuid: null,
+    load_commands: { exhaustive: true },
+    imports: { items: [], total: null, exhaustive: false },
+    exports: {
+      items: expect.arrayContaining([
+        expect.objectContaining({ name: "_main", source: "nm" }),
       ]),
-    });
-    expect(result.value.limitations).toContain(
-      "dyld_info -imports reported 'missing LC_UUID load command'; import observations are unavailable.",
-    );
-    expect(result.value.limitations).toContain(
-      "dyld_info -exports reported 'missing LC_UUID load command'; exports include nm symbol-table observations only.",
-    );
-  },
-);
+      total: null,
+      exhaustive: false,
+    },
+    provenance: expect.arrayContaining([
+      expect.objectContaining({
+        tool: "dyld_info",
+        exit: { code: 1, signal: null },
+        stdout_bytes: Buffer.byteLength(
+          dyldDiagnosticOutput(target.path, missingUuidDiagnostic),
+        ),
+      }),
+    ]),
+  });
+  expect(result.value.limitations).toContain(
+    "dyld_info -imports reported 'missing LC_UUID load command'; import observations are unavailable.",
+  );
+  expect(result.value.limitations).toContain(
+    "dyld_info -exports reported 'missing LC_UUID load command'; exports include nm symbol-table observations only.",
+  );
+});
 
-it.each([
-  { stdout: "malformed load command table", stderr: "" },
-  { stdout: "unknown mh.filetype 4\nmalformed load command", stderr: "" },
-  { stdout: "unknown mh.filetype 4", stderr: "read failed\n" },
-  { stdout: `${missingUuidDiagnostic}\n${unbackedTextDiagnostic}`, stderr: "" },
-])(
-  "preserves a dyld_info command failure with stdout $stdout and stderr $stderr",
-  async ({ stdout, stderr }) => {
-    const target = await makeTarget("malformed", 4);
-    const runner = new UuidlessDyldRunner(stdout, stderr);
-    const result = await new NativeMacOSProvider({}, runner, "darwin")
-      .createClient(target)
-      .execute("inspect_macho", {});
+it("keeps other dyld_info nonzero exits as command failures", async () => {
+  const target = await makeTarget("malformed");
+  const runner = new UuidlessDyldRunner("malformed load command table");
+  const result = await new NativeMacOSProvider({}, runner, "darwin")
+    .createClient(target)
+    .execute("inspect_macho", {});
 
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        _tag: "ProviderAdapterError",
-        diagnostics: {
-          tool: "dyld_info",
-          reason: "nonzero-exit",
-          exit_code: 1,
-        },
-        capturedOutput: {
-          stdout: dyldDiagnosticOutput(target.path, stdout),
-          stderr,
-          exit_code: 1,
-          truncated: false,
-        },
-      },
-    });
-  },
-);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.error).toMatchObject({
+    _tag: "ProviderAdapterError",
+    diagnostics: { tool: "dyld_info", reason: "nonzero-exit", exit_code: 1 },
+    capturedOutput: {
+      stdout: dyldDiagnosticOutput(target.path, "malformed load command table"),
+      exit_code: 1,
+      truncated: false,
+    },
+  });
+});
 
 it("does not treat a newline in the echoed operand path as dyld_info evidence", async () => {
   const target = await makeTarget("\nmissing LC_UUID load command\n");

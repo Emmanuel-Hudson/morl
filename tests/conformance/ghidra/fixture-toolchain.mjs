@@ -155,7 +155,11 @@ export const LANE_TOOLCHAINS = Object.freeze({
   loongarch: [
     // A GNU cross compiler names its configured target; a host gcc answers
     // --version but cannot emit LoongArch code.
-    runs(tools.loongarchGcc, /^loongarch64-linux-gnu/u, ["-dumpmachine"]),
+    runs(
+      tools.loongarchGcc,
+      /^loongarch64(?:-[a-z0-9]+)*-linux-gnu(?:-[a-z0-9.]+)?\s*$/u,
+      ["-dumpmachine"],
+    ),
     runs(tools.loongarchReadelf, gnuReadelf),
   ],
   // The ESP image and flash lanes build ESP32-C3 ELF files with the same

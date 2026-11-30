@@ -214,7 +214,9 @@ try {
 
     // Ghidra's APPLIED label is not proof of the value it wrote. Each dynamic
     // relocation is checked at its readelf-reported site against the symbol
-    // address plus addend, and against the unrelocated source bytes.
+    // address plus addend. The source slot is checked only for remaining
+    // unrelocated: its initial value is toolchain-dependent (zero, an absolute
+    // symbol value, or a PLT stub), so it is not an oracle for the fixup.
     const sharedSource = await readFile(fixture.shared.path);
     for (const entry of [relocation64, jumpSlot]) {
       const address = relocationAddress(entry);
@@ -231,17 +233,6 @@ try {
       );
       const mapping = await call("address_to_file_offset", { address });
       const sourcePointer = sharedSource.readBigUInt64LE(mapping.file_offset);
-      if (entry.type === "R_LARCH_64") {
-        // The fixture emits `.quad rea_loongarch_global`, so this data slot
-        // holds the unrelocated absolute value Ghidra must rebase.
-        assert.equal(
-          sourcePointer,
-          BigInt(entry.symbolValue) + entry.addend,
-          "R_LARCH_64 source bytes do not hold the unrelocated absolute value",
-        );
-      }
-      // A JUMP_SLOT slot starts as its PLT stub address; both the dynamic
-      // linker and Ghidra replace it with the resolved symbol address.
       assert.notEqual(
         sourcePointer,
         loongArchPointer(loaded.bytes_hex),
@@ -384,8 +375,7 @@ try {
         "relocation sites and type ids retained from readelf",
         "applied R_LARCH_64 and R_LARCH_JUMP_SLOT fixups at their reported sites",
         "loaded relocation pointers equal image base plus symbol value and addend",
-        "R_LARCH_64 source slot holds the unrelocated absolute value",
-        "both loaded pointers differ from their unrelocated source slots",
+        "both loaded pointers differ from their toolchain-dependent source slots",
         "fixed probe instruction bytes and listing text",
         "relocated global bytes",
         "constant-folded probe pseudocode",

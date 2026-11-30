@@ -34,6 +34,7 @@ import {
 } from "./lib/verifier-run.mjs";
 import { VerifierFixture } from "./lib/verifier-fixture.mjs";
 import { createVerifierCommands } from "./lib/verify-commands.mjs";
+import { bindVerifierCommandInterruption } from "./lib/verifier-command-interruption.mjs";
 import { requireLaneToolchain } from "../tests/conformance/ghidra/fixture-toolchain.mjs";
 
 // Optional cross-target lane. No tool acquisition and no target execution.
@@ -88,16 +89,25 @@ for (const setting of ["GHIDRA_HEADLESS_MAXMEM", "GHIDRA_MAXMEM"])
 // Compiler, reader and CLI launches share one command owner. A timeout stops
 // that process group.
 const commands = await createVerifierCommands();
+const commandInterruption = bindVerifierCommandInterruption(commands);
+const execOwned = commandInterruption.exec;
+const ownedCommands = { exec: execOwned };
+const { untilInterrupted, throwIfInterrupted } = commandInterruption;
 const reports = [];
 let primaryFailure;
 try {
-  const fixture = await buildLoongArchFixture(workspace, commands);
-  const shared = await inspectLoongArchReadelf(commands, fixture.shared.path, {
-    type: 3,
-    flags: 0x43,
-  });
+  throwIfInterrupted();
+  const fixture = await buildLoongArchFixture(workspace, ownedCommands);
+  const shared = await inspectLoongArchReadelf(
+    ownedCommands,
+    fixture.shared.path,
+    {
+      type: 3,
+      flags: 0x43,
+    },
+  );
   const oldWorld = await inspectLoongArchReadelf(
-    commands,
+    ownedCommands,
     fixture.old_world.path,
     {
       type: 3,
@@ -105,7 +115,7 @@ try {
     },
   );
   const executable = await inspectLoongArchReadelf(
-    commands,
+    ownedCommands,
     fixture.executable.path,
     {
       type: 2,
@@ -147,13 +157,16 @@ try {
     stderr = (stderr + chunk.toString()).slice(-65536);
   });
   const call = async (name, args = {}) => {
-    const reply = await client.callTool({ name, arguments: args }, undefined, {
-      timeout: 300000,
-    });
+    const reply = await untilInterrupted(
+      client.callTool({ name, arguments: args }, undefined, {
+        timeout: 300000,
+        signal: commandInterruption.signal,
+      }),
+    );
     return requireMcpOperationResult(reply, name);
   };
   try {
-    await owner.open(client, transport);
+    await untilInterrupted(owner.open(client, transport));
     const target = await call("open_binary", {
       path: fixture.shared.path,
       provider_id: "ghidra",
@@ -324,7 +337,7 @@ try {
     }
 
     // Same public operation through the CLI, not a private injected provider.
-    const cli = await commands.exec(
+    const cli = await execOwned(
       process.execPath,
       [
         entrypoint,
@@ -412,6 +425,9 @@ if (cleanupFailure !== undefined)
             ),
     },
   );
+// A signal during finalization keeps the diagnostic workspace. The handlers
+// stay installed through fixture release so a late signal cannot skip cleanup.
+commandInterruption.retainWorkspaceIfInterrupted(workspaceFixture);
 const completed = await completeVerifierRun(run);
 let lineageFailure;
 try {
@@ -437,7 +453,15 @@ if (primaryFailure !== undefined)
     `LoongArch verification failed; retained workspace: ${workspace}`,
     { cause: primaryFailure },
   );
+const interrupted = commandInterruption.reason();
+if (interrupted !== undefined)
+  throw retainWorkspace(
+    `LoongArch verification interrupted; retained diagnostic workspace: ${workspace}`,
+    { cause: interrupted },
+  );
 await workspaceFixture.release();
+const releaseInterrupted = commandInterruption.finish();
+if (releaseInterrupted !== undefined) throw releaseInterrupted;
 console.log(
   JSON.stringify(
     {

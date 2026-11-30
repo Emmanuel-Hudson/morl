@@ -225,9 +225,15 @@ export function assertLoongArchProbeInstructions(instructions, address) {
     );
 }
 
-/** The probe folds to 5 + 3; pseudocode presence alone is not semantics. */
+/** The probe folds to one unconditional `return 8;`, with no input dependency. */
 export function assertLoongArchProbePseudocode(pseudocode) {
   assert.equal(typeof pseudocode, "string");
-  assert.match(pseudocode, /\breturn\b/u);
-  assert.match(pseudocode, /\b8\b/u);
+  const returns = [...pseudocode.matchAll(/^\s*return\s+([^;]+);\s*$/gmu)].map(
+    (match) => match[1].trim(),
+  );
+  assert.deepEqual(
+    returns,
+    ["8"],
+    "Probe pseudocode must contain exactly one unconditional return of the constant 8",
+  );
 }

@@ -184,9 +184,16 @@ describe("LoongArch real-verifier independent expectations", () => {
         "\nundefined8 rea_loongarch_probe(void)\n\n{\n  return 8;\n}\n\n",
       ),
     ).not.toThrow();
-    expect(() =>
-      assertLoongArchProbePseudocode("void rea_loongarch_probe(void) {}"),
-    ).toThrow();
+    for (const pseudocode of [
+      "void rea_loongarch_probe(void) {}",
+      "long rea_loongarch_probe(long a0) { return a0 + 8; }",
+      "long rea_loongarch_probe(void) { return 8 - 1; }",
+      "long rea_loongarch_probe(void) { return 9; }",
+      "long rea_loongarch_probe(void) { if (a0) return 8; return 8; }",
+    ])
+      expect(() => assertLoongArchProbePseudocode(pseudocode)).toThrow(
+        /exactly one unconditional return of the constant 8/u,
+      );
   });
 
   it("parses default and address-space-prefixed coordinates", () => {
